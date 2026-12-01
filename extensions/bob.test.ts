@@ -773,6 +773,11 @@ describe("provider discovery", () => {
 		expect(modelCall?.headers?.Authorization).toBe("Bearer fresh-sso-token");
 		expect(modelCall?.headers?.["x-instance-id"]).toBe("instance-1");
 		expect(modelCall?.headers?.["x-team-id"]).toBe("team-1");
+		// Env vars supply both instance and team, so no profile call should be made.
+		expect(calls.map((c) => c.url)).toEqual([
+			"https://api.us-east.bob.ibm.com/authn/v1/auth/refresh",
+			"https://api.us-east.bob.ibm.com/inference/v1/model/info",
+		]);
 		expect(credentials.bobModelCatalog).toHaveLength(1);
 
 		const existingModels = [
@@ -895,6 +900,38 @@ describe("provider discovery", () => {
 		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
 		const pair = await fetchBobRoutingPair("test-token");
 		expect(pair).toBeUndefined();
+	});
+
+	test("env vars win over profile-discovered routing pair in modifyModels", async () => {
+		process.env.IBM_BOB_INSTANCE_ID = "env-instance";
+		process.env.IBM_BOB_TEAM_ID = "env-team";
+		const captured = captureProviderRegistration();
+		await bobProvider(captured.pi);
+		const existingModels = [
+			{
+				id: "premium",
+				name: "IBM Bob Premium",
+				api: "openai-completions",
+				provider: "ibm-bob",
+				baseUrl: "https://api.us-east.bob.ibm.com/inference/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 8192,
+			},
+		];
+		const credentials = {
+			access: "sso-token",
+			refresh: "refresh",
+			expires: Date.now() + 60_000,
+			// Profile-discovered pair that env should override.
+			bobRoutingPair: { instanceId: "profile-instance", teamId: "profile-team" },
+		};
+		const modified = captured.registration.oauth.modifyModels(existingModels, credentials);
+		const bobModel = modified.find((m: any) => m.provider === "ibm-bob");
+		expect(bobModel?.headers?.["x-instance-id"]).toBe("env-instance");
+		expect(bobModel?.headers?.["x-team-id"]).toBe("env-team");
 	});
 
 	test("profile-discovered routing pair is stamped on models via modifyModels", async () => {

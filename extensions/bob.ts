@@ -662,11 +662,14 @@ export async function fetchBobRoutingPair(accessToken: string): Promise<BobRouti
 			signal: controller.signal,
 		});
 		if (!response.ok) {
-			bobLog(`profile fetch failed: ${response.status}`);
+			console.warn(`pi-bob: profile fetch failed (${response.status}); routing headers unavailable. Set IBM_BOB_INSTANCE_ID and IBM_BOB_TEAM_ID to skip this.`);
 			return undefined;
 		}
 		const body = await readJsonResponse(response);
-		if (!isRecord(body) || !Array.isArray(body.instances)) return undefined;
+		if (!isRecord(body) || !Array.isArray(body.instances)) {
+			bobLog("profile fetch: unexpected response shape");
+			return undefined;
+		}
 		for (const inst of body.instances) {
 			if (!isRecord(inst)) continue;
 			// Skip suspended instances.
@@ -682,14 +685,13 @@ export async function fetchBobRoutingPair(accessToken: string): Promise<BobRouti
 			if (!teamId) console.warn("pi-bob: profile returned no team for the active instance; requests may 402.");
 			return pair;
 		}
-		bobLog("profile fetch: no active instance found");
+		console.warn("pi-bob: profile fetch found no active instance; routing headers unavailable. Set IBM_BOB_INSTANCE_ID and IBM_BOB_TEAM_ID to skip this.");
 		return undefined;
 	} catch (error) {
-		if (controller.signal.aborted) {
-			bobLog(`profile fetch timed out after ${timeoutMs}ms`);
-		} else {
-			bobLog(`profile fetch failed: ${error instanceof Error ? error.message : String(error)}`);
-		}
+		const reason = controller.signal.aborted
+			? `timed out after ${timeoutMs}ms`
+			: (error instanceof Error ? error.message : String(error));
+		console.warn(`pi-bob: profile fetch failed (${reason}); routing headers unavailable. Set IBM_BOB_INSTANCE_ID and IBM_BOB_TEAM_ID to skip this.`);
 		return undefined;
 	} finally {
 		clearTimeout(timeout);
@@ -702,10 +704,11 @@ async function attachBobCredentials(
 ): Promise<BobOAuthCredentials> {
 	const settings = readBobShellSettings();
 
-	// Fetch routing pair when env/settings don't supply an instance id.
+	// Fetch routing pair when env/settings don't supply both instance and team.
 	// Runs independently of model discovery so API-key flows stay unaffected.
 	let routingPair: BobRoutingPair | undefined = cachedRoutingPair(previous);
-	const needsRoutingDiscovery = !(env("IBM_BOB_INSTANCE_ID") ?? settings?.ibm?.instanceId);
+	const needsRoutingDiscovery = !(env("IBM_BOB_INSTANCE_ID") ?? settings?.ibm?.instanceId)
+		|| !(env("IBM_BOB_TEAM_ID") ?? settings?.ibm?.teamId);
 	if (needsRoutingDiscovery) {
 		// Try live fetch first; fall back to previous cached pair on failure.
 		const freshPair = await fetchBobRoutingPair(credentials.access);
@@ -1052,7 +1055,9 @@ async function refreshBobToken(credentials: OAuthCredentials): Promise<OAuthCred
 	// no cached catalog exists.
 	const existingCatalog = cachedCatalog(credentials);
 	const existingPair = cachedRoutingPair(credentials);
-	const needsRoutingDiscovery = !(env("IBM_BOB_INSTANCE_ID") ?? readBobShellSettings()?.ibm?.instanceId);
+	const legacySettings = readBobShellSettings();
+	const needsRoutingDiscovery = !(env("IBM_BOB_INSTANCE_ID") ?? legacySettings?.ibm?.instanceId)
+		|| !(env("IBM_BOB_TEAM_ID") ?? legacySettings?.ibm?.teamId);
 	if (existingCatalog && (!needsRoutingDiscovery || existingPair)) {
 		bobLog(`refresh: reusing cached catalog (${existingCatalog.length} models) and routing pair; skipping rediscovery`);
 		return { ...refreshed, bobModelCatalog: existingCatalog, ...(existingPair ? { bobRoutingPair: existingPair } : {}) };
