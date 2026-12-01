@@ -4,6 +4,7 @@ import { createServer as createNetServer } from "node:net";
 import bobProvider, {
 	applyBobAuthHeaders,
 	buildModels,
+	fetchBobRoutingPair,
 	parseBobModelCatalog,
 	type BobDiscoveredModel,
 } from "./bob.ts";
@@ -17,6 +18,7 @@ const ENV_KEYS = [
 	"IBM_BOB_BASE_URL",
 	"IBM_BOB_CONTEXT_WINDOW",
 	"IBM_BOB_CREDITS_PER_MILLION",
+	"IBM_BOB_DEBUG",
 	"IBM_BOB_DISCOVER_MODELS",
 	"IBM_BOB_FORCE_ADAPTIVE_THINKING",
 	"IBM_BOB_HEADERS_JSON",
@@ -623,6 +625,14 @@ describe("provider discovery", () => {
 					headers: { "Content-Type": "application/json" },
 				});
 			}
+			if (url.endsWith("/admin/v1/profile")) {
+				return new Response(
+					JSON.stringify({
+						instances: [{ instance_id: "inst-1", instance_status: "active", teams: [{ id: "team-1" }] }],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
 			if (url.endsWith("/inference/v1/model/info")) {
 				return new Response(JSON.stringify(modelInfoPayload()), {
 					status: 200,
@@ -647,8 +657,10 @@ describe("provider discovery", () => {
 		expect(credentials.access).toBe("login-sso-token");
 		expect(credentials.refresh).toBe("login-refresh");
 		expect(credentials.bobModelCatalog).toHaveLength(1);
+		expect(credentials.bobRoutingPair).toEqual({ instanceId: "inst-1", teamId: "team-1" });
 		expect(calls).toEqual([
 			"https://api.us-east.bob.ibm.com/authn/v1/auth/token",
+			"https://api.us-east.bob.ibm.com/admin/v1/profile",
 			"https://api.us-east.bob.ibm.com/inference/v1/model/info",
 		]);
 	});
@@ -743,6 +755,7 @@ describe("provider discovery", () => {
 					headers: { "Content-Type": "application/json" },
 				});
 			}
+			// model/info only — no profile call expected because env vars supply routing.
 			return new Response(JSON.stringify(modelInfoPayload()), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
@@ -793,6 +806,10 @@ describe("provider discovery", () => {
 			"other-provider/other-model",
 			"ibm-bob/premium-ide",
 		]);
+		// Routing headers must be stamped on the discovered model.
+		const bobModel = modified.find((m: any) => m.provider === "ibm-bob");
+		expect(bobModel?.headers?.["x-instance-id"]).toBe("instance-1");
+		expect(bobModel?.headers?.["x-team-id"]).toBe("team-1");
 	});
 
 	test("preserves the previous SSO catalog when rediscovery fails", async () => {
@@ -846,5 +863,66 @@ describe("provider discovery", () => {
 			bobModelCatalog: previousCatalog,
 		});
 		expect(credentials.bobModelCatalog).toEqual(previousCatalog);
+	});
+
+	test("fetchBobRoutingPair returns instance and team from the profile endpoint", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [
+						{ instance_id: "inst-suspended", instance_status: "suspended", teams: [{ id: "team-suspended" }] },
+						{ instance_id: "inst-active", instance_status: "active", teams: [{ id: "team-active" }] },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const pair = await fetchBobRoutingPair("test-token");
+		expect(pair).toEqual({ instanceId: "inst-active", teamId: "team-active" });
+	});
+
+	test("fetchBobRoutingPair skips instances with no team and returns undefined when nothing valid", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ instances: [{ instance_id: "inst-1", instance_status: "active", teams: [] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		console.warn = () => {};
+		const pair = await fetchBobRoutingPair("test-token");
+		expect(pair).toEqual({ instanceId: "inst-1" });
+	});
+
+	test("fetchBobRoutingPair returns undefined on a non-200 response", async () => {
+		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
+		const pair = await fetchBobRoutingPair("test-token");
+		expect(pair).toBeUndefined();
+	});
+
+	test("profile-discovered routing pair is stamped on models via modifyModels", async () => {
+		const captured = captureProviderRegistration();
+		await bobProvider(captured.pi);
+		const existingModels = [
+			{
+				id: "premium",
+				name: "IBM Bob Premium",
+				api: "openai-completions",
+				provider: "ibm-bob",
+				baseUrl: "https://api.us-east.bob.ibm.com/inference/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 8192,
+			},
+		];
+		const credentials = {
+			access: "sso-token",
+			refresh: "refresh",
+			expires: Date.now() + 60_000,
+			bobRoutingPair: { instanceId: "inst-profile", teamId: "team-profile" },
+		};
+		const modified = captured.registration.oauth.modifyModels(existingModels, credentials);
+		const bobModel = modified.find((m: any) => m.provider === "ibm-bob");
+		expect(bobModel?.headers?.["x-instance-id"]).toBe("inst-profile");
+		expect(bobModel?.headers?.["x-team-id"]).toBe("team-profile");
 	});
 });

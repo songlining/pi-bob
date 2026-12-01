@@ -46,8 +46,14 @@ export interface BobDiscoveredModel {
 	cost: BobModelConfig["cost"];
 }
 
+interface BobRoutingPair {
+	instanceId: string;
+	teamId?: string;
+}
+
 interface BobOAuthCredentials extends OAuthCredentials {
 	bobModelCatalog?: BobDiscoveredModel[];
+	bobRoutingPair?: BobRoutingPair;
 }
 
 interface BobShellSettings {
@@ -79,6 +85,7 @@ const DEFAULT_MODELS = ["premium"];
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS = 5000;
+const DEFAULT_PROFILE_FETCH_TIMEOUT_MS = 5000;
 const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 1_048_576;
 const MAX_CATALOG_ENTRIES = 500;
@@ -271,13 +278,32 @@ function parseJsonHeaders(): Record<string, string> | undefined {
 	}
 }
 
+// Resolve routing pair from env and legacy settings only (no credentials available at load time).
+function staticRoutingPair(settings?: BobShellSettings): Partial<BobRoutingPair> {
+	return {
+		instanceId: env("IBM_BOB_INSTANCE_ID") ?? settings?.ibm?.instanceId,
+		teamId: env("IBM_BOB_TEAM_ID") ?? settings?.ibm?.teamId,
+	};
+}
+
+// Merge routing sources: env/legacy win; fall through to the profile-discovered pair.
+function resolveRoutingPair(
+	settings: BobShellSettings | undefined,
+	discovered: BobRoutingPair | undefined,
+): BobRoutingPair | undefined {
+	const envInstanceId = env("IBM_BOB_INSTANCE_ID") ?? settings?.ibm?.instanceId;
+	const envTeamId = env("IBM_BOB_TEAM_ID") ?? settings?.ibm?.teamId;
+	const instanceId = envInstanceId ?? discovered?.instanceId;
+	if (!instanceId) return undefined;
+	return { instanceId, teamId: envTeamId ?? discovered?.teamId };
+}
+
 function buildHeaders(settings?: BobShellSettings): Record<string, string> | undefined {
 	const headers: Record<string, string> = {
 		"User-Agent": env("IBM_BOB_USER_AGENT") ?? "pi-bob/0.2.2",
 	};
 
-	const instanceId = env("IBM_BOB_INSTANCE_ID") ?? settings?.ibm?.instanceId;
-	const teamId = env("IBM_BOB_TEAM_ID") ?? settings?.ibm?.teamId;
+	const { instanceId, teamId } = staticRoutingPair(settings);
 	if (instanceId) headers["x-instance-id"] = instanceId;
 	if (teamId) headers["x-team-id"] = teamId;
 
@@ -455,6 +481,18 @@ function cachedCatalog(credentials: OAuthCredentials | undefined): BobDiscovered
 	return sanitizeCachedCatalog((credentials as BobOAuthCredentials | undefined)?.bobModelCatalog);
 }
 
+function sanitizeCachedRoutingPair(value: unknown): BobRoutingPair | undefined {
+	if (!isRecord(value)) return undefined;
+	const instanceId = safeCatalogLabel(value.instanceId);
+	if (!instanceId) return undefined;
+	const teamId = safeCatalogLabel(value.teamId);
+	return { instanceId, ...(teamId ? { teamId } : {}) };
+}
+
+function cachedRoutingPair(credentials: OAuthCredentials | undefined): BobRoutingPair | undefined {
+	return sanitizeCachedRoutingPair((credentials as BobOAuthCredentials | undefined)?.bobRoutingPair);
+}
+
 // Bob's catalog prices every route at 0, so the Bobcoin rate table supplies the cost
 // pi shows. Any bucket IBM does populate wins over the table.
 function bobCost(
@@ -606,18 +644,86 @@ async function fetchBobModelCatalog(
 	}
 }
 
-async function attachBobModelCatalog(
+// Fetch instance_id + team_id from /admin/v1/profile (Bearer only; no routing headers needed).
+// Called when neither env vars nor ~/.bob/settings.json supply the pair — i.e. fresh Bob 2.x installs.
+export async function fetchBobRoutingPair(accessToken: string): Promise<BobRoutingPair | undefined> {
+	const controller = new AbortController();
+	const timeoutMs = envInt("IBM_BOB_MODEL_DISCOVERY_TIMEOUT_MS", DEFAULT_PROFILE_FETCH_TIMEOUT_MS);
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
+	bobLog(`profile fetch → ${bobOrigin()}/admin/v1/profile (timeout=${timeoutMs}ms)`);
+	try {
+		const response = await fetch(`${bobOrigin()}/admin/v1/profile`, {
+			method: "GET",
+			headers: {
+				Accept: "application/json",
+				Authorization: `Bearer ${accessToken}`,
+				"User-Agent": env("IBM_BOB_USER_AGENT") ?? "pi-bob/0.2.2",
+			},
+			signal: controller.signal,
+		});
+		if (!response.ok) {
+			bobLog(`profile fetch failed: ${response.status}`);
+			return undefined;
+		}
+		const body = await readJsonResponse(response);
+		if (!isRecord(body) || !Array.isArray(body.instances)) return undefined;
+		for (const inst of body.instances) {
+			if (!isRecord(inst)) continue;
+			// Skip suspended instances.
+			if (typeof inst.instance_status === "string" && inst.instance_status !== "active") continue;
+			const instanceId = safeCatalogLabel(inst.instance_id);
+			if (!instanceId) continue;
+			let teamId: string | undefined;
+			if (Array.isArray(inst.teams) && inst.teams.length > 0) {
+				teamId = safeCatalogLabel((inst.teams[0] as Record<string, unknown>)?.id);
+			}
+			const pair: BobRoutingPair = { instanceId, ...(teamId ? { teamId } : {}) };
+			bobLog(`profile fetch ok: instance=${instanceId}, team=${teamId ?? "none"}`);
+			if (!teamId) console.warn("pi-bob: profile returned no team for the active instance; requests may 402.");
+			return pair;
+		}
+		bobLog("profile fetch: no active instance found");
+		return undefined;
+	} catch (error) {
+		if (controller.signal.aborted) {
+			bobLog(`profile fetch timed out after ${timeoutMs}ms`);
+		} else {
+			bobLog(`profile fetch failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return undefined;
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
+async function attachBobCredentials(
 	credentials: OAuthCredentials,
 	previous?: OAuthCredentials,
 ): Promise<BobOAuthCredentials> {
+	const settings = readBobShellSettings();
+
+	// Fetch routing pair when env/settings don't supply an instance id.
+	// Runs independently of model discovery so API-key flows stay unaffected.
+	let routingPair: BobRoutingPair | undefined = cachedRoutingPair(previous);
+	const needsRoutingDiscovery = !(env("IBM_BOB_INSTANCE_ID") ?? settings?.ibm?.instanceId);
+	if (needsRoutingDiscovery) {
+		// Try live fetch first; fall back to previous cached pair on failure.
+		const freshPair = await fetchBobRoutingPair(credentials.access);
+		if (freshPair) routingPair = freshPair;
+	}
+
 	if (!envBool("IBM_BOB_DISCOVER_MODELS", true)) {
 		const previousCatalog = cachedCatalog(previous);
-		return previousCatalog ? { ...credentials, bobModelCatalog: previousCatalog } : credentials;
+		return {
+			...credentials,
+			...(previousCatalog ? { bobModelCatalog: previousCatalog } : {}),
+			...(routingPair ? { bobRoutingPair: routingPair } : {}),
+		};
 	}
 
 	try {
-		const catalog = await fetchBobModelCatalog(credentials.access, "Bearer", readBobShellSettings());
-		return { ...credentials, bobModelCatalog: catalog };
+		const catalog = await fetchBobModelCatalog(credentials.access, "Bearer", settings);
+		return { ...credentials, bobModelCatalog: catalog, ...(routingPair ? { bobRoutingPair: routingPair } : {}) };
 	} catch (error) {
 		const previousCatalog = cachedCatalog(previous);
 		console.warn(
@@ -625,7 +731,11 @@ async function attachBobModelCatalog(
 				previousCatalog ? "the previously cached catalog" : "configured fallback models"
 			}.`,
 		);
-		return previousCatalog ? { ...credentials, bobModelCatalog: previousCatalog } : credentials;
+		return {
+			...credentials,
+			...(previousCatalog ? { bobModelCatalog: previousCatalog } : {}),
+			...(routingPair ? { bobRoutingPair: routingPair } : {}),
+		};
 	}
 }
 
@@ -915,7 +1025,7 @@ async function loginBob(callbacks: OAuthLoginCallbacks): Promise<OAuthCredential
 		const credentials = credentialsFromTokenResponse(await postToken("/authn/v1/auth/token", { code }));
 		bobLog(`login: access token exchanged (+${elapsed()})`);
 
-		const withCatalog = await attachBobModelCatalog(credentials);
+		const withCatalog = await attachBobCredentials(credentials);
 		bobLog(`login: model catalog attached (+${elapsed()})`);
 
 		return withCatalog;
@@ -941,21 +1051,45 @@ async function refreshBobToken(credentials: OAuthCredentials): Promise<OAuthCred
 	// catalog is already cached; rediscovery still happens on login and whenever
 	// no cached catalog exists.
 	const existingCatalog = cachedCatalog(credentials);
-	if (existingCatalog) {
-		bobLog(`refresh: reusing cached catalog (${existingCatalog.length} models); skipping rediscovery`);
-		return { ...refreshed, bobModelCatalog: existingCatalog };
+	const existingPair = cachedRoutingPair(credentials);
+	const needsRoutingDiscovery = !(env("IBM_BOB_INSTANCE_ID") ?? readBobShellSettings()?.ibm?.instanceId);
+	if (existingCatalog && (!needsRoutingDiscovery || existingPair)) {
+		bobLog(`refresh: reusing cached catalog (${existingCatalog.length} models) and routing pair; skipping rediscovery`);
+		return { ...refreshed, bobModelCatalog: existingCatalog, ...(existingPair ? { bobRoutingPair: existingPair } : {}) };
 	}
-	return attachBobModelCatalog(refreshed, credentials);
+	return attachBobCredentials(refreshed, credentials);
 }
 
 function modifyModelsFromCachedCatalog(
 	models: Model<Api>[],
 	credentials: OAuthCredentials,
 	api: CompatibleApi,
+	settings: BobShellSettings | undefined,
 ): Model<Api>[] {
-	if (!envBool("IBM_BOB_DISCOVER_MODELS", true)) return models;
-	const catalog = cachedCatalog(credentials);
 	const otherProviders = models.filter((model) => model.provider !== PROVIDER_ID);
+
+	// Resolve routing headers: env/legacy win; fall through to profile-discovered pair.
+	const discoveredPair = cachedRoutingPair(credentials);
+	const pair = resolveRoutingPair(settings, discoveredPair);
+	const routingHeaders: Record<string, string> | undefined = pair
+		? {
+				...(pair.instanceId ? { "x-instance-id": pair.instanceId } : {}),
+				...(pair.teamId ? { "x-team-id": pair.teamId } : {}),
+		  }
+		: undefined;
+
+	if (!envBool("IBM_BOB_DISCOVER_MODELS", true)) {
+		if (!routingHeaders) return models;
+		// Even when catalog discovery is off, stamp routing headers on ibm-bob models.
+		return [
+			...otherProviders,
+			...models
+				.filter((m) => m.provider === PROVIDER_ID)
+				.map((m) => ({ ...m, headers: { ...m.headers, ...routingHeaders } }) as Model<Api>),
+		];
+	}
+
+	const catalog = cachedCatalog(credentials);
 	const discovered = buildModels(api, catalog).map(
 		(model) =>
 			({
@@ -963,6 +1097,7 @@ function modifyModelsFromCachedCatalog(
 				api: BOB_API,
 				provider: PROVIDER_ID,
 				baseUrl: providerRequestBaseUrl(api),
+				...(routingHeaders ? { headers: routingHeaders } : {}),
 			}) as Model<Api>,
 	);
 	return [...otherProviders, ...discovered];
@@ -998,7 +1133,7 @@ export default async function (pi: ExtensionAPI) {
 			login: loginBob,
 			refreshToken: refreshBobToken,
 			getApiKey: (credentials) => credentials.access,
-			modifyModels: (models, credentials) => modifyModelsFromCachedCatalog(models, credentials, api),
+			modifyModels: (models, credentials) => modifyModelsFromCachedCatalog(models, credentials, api, settings),
 		},
 	});
 }
