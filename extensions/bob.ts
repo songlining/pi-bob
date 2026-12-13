@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
 	Api,
 	AssistantMessageEventStream,
@@ -11,6 +11,7 @@ import type {
 import { anthropicMessagesApi, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { exec } from "node:child_process";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
@@ -51,6 +52,15 @@ interface BobRoutingPair {
 	teamId?: string;
 }
 
+interface BobBudget {
+	/** Percentage of monthly allowance remaining; negative when over budget. */
+	percentage: number;
+	/** Raw usage in Bobcoins. */
+	usage: number;
+	/** Monthly budget limit in Bobcoins, or undefined when unlimited. */
+	budgetLimit: number | undefined;
+}
+
 interface BobOAuthCredentials extends OAuthCredentials {
 	bobModelCatalog?: BobDiscoveredModel[];
 	bobRoutingPair?: BobRoutingPair;
@@ -86,6 +96,9 @@ const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS = 5000;
 const DEFAULT_PROFILE_FETCH_TIMEOUT_MS = 5000;
+const BOB_FEEDBACK_URL = "https://bob.ibm.com";
+/** Matches Bob IDE's red-badge threshold: show warning when < 3% remaining. */
+const BUDGET_WARN_THRESHOLD = 3;
 const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 1_048_576;
 const MAX_CATALOG_ENTRIES = 500;
@@ -698,6 +711,71 @@ export async function fetchBobRoutingPair(accessToken: string): Promise<BobRouti
 	}
 }
 
+// Fetch budget from /admin/v1/profile for the given routing pair. Separate round-trip
+// from the routing-pair lookup, but the same endpoint and response shape.
+export async function fetchBobBudget(
+	accessToken: string,
+	routingPair?: BobRoutingPair,
+): Promise<BobBudget | undefined> {
+	const controller = new AbortController();
+	const timeoutMs = envInt("IBM_BOB_PROFILE_FETCH_TIMEOUT_MS", DEFAULT_PROFILE_FETCH_TIMEOUT_MS);
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
+	bobLog(`budget fetch → ${bobOrigin()}/admin/v1/profile (timeout=${timeoutMs}ms)`);
+	try {
+		const response = await fetch(`${bobOrigin()}/admin/v1/profile`, {
+			method: "GET",
+			headers: {
+				Accept: "application/json",
+				Authorization: `Bearer ${accessToken}`,
+				"User-Agent": env("IBM_BOB_USER_AGENT") ?? "pi-bob/0.2.2",
+			},
+			signal: controller.signal,
+		});
+		if (!response.ok) {
+			bobLog(`budget fetch: profile returned ${response.status}`);
+			return undefined;
+		}
+		const body = await readJsonResponse(response);
+		if (!isRecord(body) || !Array.isArray(body.instances)) return undefined;
+
+		for (const inst of body.instances) {
+			if (!isRecord(inst)) continue;
+			if (typeof inst.instance_status === "string" && inst.instance_status !== "active") continue;
+			const instanceId = safeCatalogLabel(inst.instance_id);
+			if (!instanceId) continue;
+			// When a routing pair is known, match the specific instance; otherwise take the first active one.
+			if (routingPair && routingPair.instanceId !== instanceId) continue;
+
+			if (!Array.isArray(inst.teams) || inst.teams.length === 0) continue;
+			const team = routingPair?.teamId
+				? (inst.teams as Record<string, unknown>[]).find(
+						(t) => isRecord(t) && safeCatalogLabel(t.id) === routingPair.teamId,
+				  )
+				: (inst.teams[0] as Record<string, unknown>);
+
+			if (!isRecord(team)) continue;
+			const usage = typeof team.usage === "number" ? team.usage : undefined;
+			if (usage === undefined) continue;
+			const budgetLimit = typeof team.budget_limit === "number" && team.budget_limit > 0
+				? team.budget_limit
+				: undefined;
+			const percentage = budgetLimit ? Math.floor(100 - (usage / budgetLimit) * 100) : 100;
+			bobLog(`budget fetch ok: usage=${usage}, limit=${budgetLimit ?? "unlimited"}, pct=${percentage}%`);
+			return { percentage, usage, budgetLimit };
+		}
+		bobLog("budget fetch: no matching active instance/team found");
+		return undefined;
+	} catch (error) {
+		const reason = controller.signal.aborted
+			? `timed out after ${timeoutMs}ms`
+			: (error instanceof Error ? error.message : String(error));
+		bobLog(`budget fetch failed: ${reason}`);
+		return undefined;
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
 async function attachBobCredentials(
 	credentials: OAuthCredentials,
 	previous?: OAuthCredentials,
@@ -1140,5 +1218,65 @@ export default async function (pi: ExtensionAPI) {
 			getApiKey: (credentials) => credentials.access,
 			modifyModels: (models, credentials) => modifyModelsFromCachedCatalog(models, credentials, api, settings),
 		},
+	});
+
+	// Mirror Bob IDE's budget UX exactly:
+	// - session_start + agent_settled: refresh the footer balance after each turn
+	// - after_provider_response 402: the inference API signals budget exceeded;
+	//   fetch the fresh profile and prompt once per session to give feedback
+	//   (matches nJn in the IDE which fires on every 402 from the gateway).
+	let feedbackPromptFired = false;
+
+	const refreshBudgetFooter = ({ ui, modelRegistry }: ExtensionContext) =>
+		(async () => {
+			const token = await modelRegistry.getApiKeyForProvider(PROVIDER_ID).catch(() => undefined)
+				?? configuredApiKey()?.value;
+			if (!token || !jwtPayload(token)) return;
+			const pair = resolveRoutingPair(settings, undefined);
+			const budget = await fetchBobBudget(token, pair);
+			if (!budget) return;
+			const { percentage: pct, usage, budgetLimit } = budget;
+			const limitLabel = budgetLimit !== undefined ? `${budgetLimit}` : "unlimited";
+			const footerText = pct <= 0
+				? `⚠️ BobCoins: exhausted (${usage}/${limitLabel})`
+				: pct < BUDGET_WARN_THRESHOLD
+					? `⚠️ BobCoins: ${pct}% remaining`
+					: `🪙 BobCoins: ${pct}% remaining`;
+			ui.setStatus("bob-budget", footerText);
+		})().catch(() => undefined);
+
+	pi.on("session_start", (_event, ctx) => {
+		if (!ctx.hasUI) return;
+		feedbackPromptFired = false;
+		void refreshBudgetFooter(ctx);
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		// Only when Bob is the active provider; otherwise the profile call is wasted.
+		if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
+		void refreshBudgetFooter(ctx);
+	});
+
+	pi.on("after_provider_response", (event, ctx) => {
+		// 402 from Bob means the monthly Bobcoin allowance is spent. Other providers
+		// (and other 402 causes) must not trigger a Bobcoin prompt.
+		if (event.status !== 402) return;
+		if (!ctx.hasUI || feedbackPromptFired || ctx.model?.provider !== PROVIDER_ID) return;
+		feedbackPromptFired = true;
+		const { ui, modelRegistry } = ctx;
+		void (async () => {
+			const token = await modelRegistry.getApiKeyForProvider(PROVIDER_ID).catch(() => undefined)
+				?? configuredApiKey()?.value;
+			if (!token || !jwtPayload(token)) return;
+			const pair = resolveRoutingPair(settings, undefined);
+			const budget = await fetchBobBudget(token, pair);
+			const { usage, budgetLimit } = budget ?? {};
+			const limitLabel = budgetLimit !== undefined ? `${budgetLimit}` : "unknown";
+			const title = `⚠️ BobCoin budget exhausted (${usage ?? "?"}/${limitLabel})`;
+			const prompt = `${title}\n\nGive feedback on Bob’s performance and you’ll be rewarded with extra credits. Open ${BOB_FEEDBACK_URL} now?`;
+			if (await ui.confirm(title, prompt)) {
+				exec(`open ${JSON.stringify(BOB_FEEDBACK_URL)}`);
+			}
+		})().catch(() => undefined);
 	});
 }

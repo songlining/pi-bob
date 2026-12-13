@@ -125,7 +125,8 @@ For SSO, do **not** copy a token out of Bob's local credential store unless IBM 
 | `IBM_BOB_KEY` | unset | Alias for `IBM_BOB_API_KEY`, matching Bob/OpenCode configuration. |
 | `IBM_BOB_API` | `openai-completions` | One of `openai-completions`, `openai-responses`, `anthropic-messages`. |
 | `IBM_BOB_DISCOVER_MODELS` | `true` | Discover visible models from `/model/info`; entries explicitly marked `exposed: false` are excluded. |
-| `IBM_BOB_MODEL_DISCOVERY_TIMEOUT_MS` | `5000` | Startup/login discovery timeout in milliseconds. |
+| `IBM_BOB_MODEL_DISCOVERY_TIMEOUT_MS` | `5000` | Startup/login discovery timeout in milliseconds. Also used by the routing-pair profile lookup. |
+| `IBM_BOB_PROFILE_FETCH_TIMEOUT_MS` | `5000` | Timeout for the Bobcoin balance lookup against `/admin/v1/profile`. |
 | `IBM_BOB_TOKEN_REQUEST_TIMEOUT_MS` | `10000` | SSO token exchange and refresh timeout in milliseconds. |
 
 ### Bob routing headers
@@ -173,6 +174,21 @@ Measured against the live endpoint on 2026-10-11 (`bobshell@2.0.6`): `credits ==
 Any route not in the table is priced at the 2.0 rate. Because the rate is flat, Pi's cost total is exact whichever bucket Pi puts cached tokens in — verified end to end: a 21,941-token `premium` turn reported `$0.021941`, which is 0.043882 Bobcoins at $0.50.
 
 The dollar figure is the **overage rate**, not marginal cost: while you are inside your plan allocation the Bobcoins are already paid for, so treat the footer as a burn gauge rather than a bill. Re-measure if the numbers look off — IBM can reprice without a CLI release.
+
+### Bobcoin balance and the low-budget prompt
+
+On SSO credentials the extension also reads your monthly allowance from `/admin/v1/profile` and shows the remainder in the Pi footer, refreshed at session start and after each turn that ran on Bob:
+
+```
+🪙 BobCoins: 42% remaining
+⚠️ BobCoins: 2% remaining
+⚠️ BobCoins: exhausted (101/100)
+```
+
+The percentage is `floor(100 - usage / budget_limit * 100)`, matching Bob IDE. Below **3%** — the threshold where the IDE turns its badge red — the extension offers to open the Bob feedback page once per session, because Bob rewards feedback with extra credits. A `402` from the inference endpoint triggers the same prompt with the real numbers.
+
+The balance is display-only: it never gates a request, and a failed lookup is silent. API-key credentials skip it, since `/admin/v1/profile` expects an SSO bearer token.
+
 
 ### OpenAI compatibility toggles
 

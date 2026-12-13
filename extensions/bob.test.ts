@@ -4,6 +4,7 @@ import { createServer as createNetServer } from "node:net";
 import bobProvider, {
 	applyBobAuthHeaders,
 	buildModels,
+	fetchBobBudget,
 	fetchBobRoutingPair,
 	parseBobModelCatalog,
 	type BobDiscoveredModel,
@@ -42,6 +43,7 @@ const ENV_KEYS = [
 	"IBM_BOB_SUPPORTS_USAGE_IN_STREAMING",
 	"IBM_BOB_TEAM_ID",
 	"IBM_BOB_TOKEN_REQUEST_TIMEOUT_MS",
+	"IBM_BOB_PROFILE_FETCH_TIMEOUT_MS",
 	"IBM_BOB_USER_AGENT",
 	"IBM_BOB_WEB_LOGIN_URL",
 	"IBM_BOB_ALLOW_EMPTY_SIGNATURE",
@@ -149,6 +151,7 @@ function captureProviderRegistration() {
 		registerProvider(_id: string, config: unknown) {
 			registration = config;
 		},
+		on() {},
 	} as ExtensionAPI;
 	return {
 		pi,
@@ -900,6 +903,119 @@ describe("provider discovery", () => {
 		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
 		const pair = await fetchBobRoutingPair("test-token");
 		expect(pair).toBeUndefined();
+	});
+
+	test("fetchBobBudget returns percentage, usage, and limit for the active team", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [
+						{
+							instance_id: "inst-1",
+							instance_status: "active",
+							teams: [{ id: "team-1", usage: 9, budget_limit: 100 }],
+						},
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token");
+		expect(budget).toEqual({ percentage: 91, usage: 9, budgetLimit: 100 });
+	});
+
+	test("fetchBobBudget computes correct percentage at the warn boundary (3%)", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 97, budget_limit: 100 }] }],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token");
+		expect(budget?.percentage).toBe(3);
+	});
+
+	test("fetchBobBudget returns negative percentage when over budget", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 110, budget_limit: 100 }] }],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token");
+		expect(budget?.percentage).toBeLessThan(0);
+	});
+
+	test("fetchBobBudget returns percentage 100 when budget_limit is absent (unlimited)", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 50 }] }],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token");
+		expect(budget).toEqual({ percentage: 100, usage: 50, budgetLimit: undefined });
+	});
+
+	test("fetchBobBudget matches the specified routing pair instance and team", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [
+						{
+							instance_id: "inst-other",
+							instance_status: "active",
+							teams: [{ id: "team-other", usage: 1, budget_limit: 10 }],
+						},
+						{
+							instance_id: "inst-target",
+							instance_status: "active",
+							teams: [
+								{ id: "team-other", usage: 2, budget_limit: 10 },
+								{ id: "team-target", usage: 5, budget_limit: 100 },
+							],
+						},
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token", { instanceId: "inst-target", teamId: "team-target" });
+		expect(budget).toEqual({ percentage: 95, usage: 5, budgetLimit: 100 });
+	});
+
+	test("fetchBobBudget returns undefined when teamId is specified but not found", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "team-1", usage: 5, budget_limit: 100 }] }],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token", { instanceId: "i", teamId: "team-missing" });
+		expect(budget).toBeUndefined();
+	});
+
+	test("fetchBobBudget returns undefined on a non-200 response", async () => {
+		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
+		console.warn = () => {};
+		const budget = await fetchBobBudget("test-token");
+		expect(budget).toBeUndefined();
+	});
+
+	test("fetchBobBudget skips suspended instances", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [
+						{ instance_id: "inst-susp", instance_status: "suspended", teams: [{ id: "t", usage: 1, budget_limit: 10 }] },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		const budget = await fetchBobBudget("test-token");
+		expect(budget).toBeUndefined();
 	});
 
 	test("env vars win over profile-discovered routing pair in modifyModels", async () => {
