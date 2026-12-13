@@ -147,14 +147,18 @@ async function assertPortCanBeRebound(port: number): Promise<void> {
 
 function captureProviderRegistration() {
 	let registration: any;
+	const handlers: Record<string, any> = {};
 	const pi = {
 		registerProvider(_id: string, config: unknown) {
 			registration = config;
 		},
-		on() {},
+		on(name: string, handler: unknown) {
+			handlers[name] = handler;
+		},
 	} as ExtensionAPI;
 	return {
 		pi,
+		handlers,
 		get registration() {
 			return registration;
 		},
@@ -1077,5 +1081,138 @@ describe("provider discovery", () => {
 		const bobModel = modified.find((m: any) => m.provider === "ibm-bob");
 		expect(bobModel?.headers?.["x-instance-id"]).toBe("inst-profile");
 		expect(bobModel?.headers?.["x-team-id"]).toBe("team-profile");
+	});
+});
+
+describe("budget footer and feedback prompt", () => {
+	const jwt = `header.${Buffer.from(JSON.stringify({ exp: 2_000_000_000 })).toString("base64url")}.signature`;
+
+	function profileResponse(usage: number, budgetLimit: number) {
+		return new Response(
+			JSON.stringify({
+				instances: [{ instance_id: "inst-1", instance_status: "active", teams: [{ id: "team-1", usage, budget_limit: budgetLimit }] }],
+			}),
+			{ status: 200, headers: { "Content-Type": "application/json" } },
+		);
+	}
+
+	function fakeContext(overrides: { model?: unknown } = {}) {
+		const statuses: Array<[string, string | undefined]> = [];
+		const confirms: Array<[string, string]> = [];
+		const ctx = {
+			hasUI: true,
+			model: overrides.model === undefined ? { provider: "ibm-bob" } : overrides.model,
+			ui: {
+				setStatus: (key: string, text: string | undefined) => statuses.push([key, text]),
+				confirm: async (title: string, message: string) => {
+					confirms.push([title, message]);
+					return false;
+				},
+			},
+			modelRegistry: {
+				getApiKeyForProvider: async () => jwt,
+			},
+		};
+		return { ctx, statuses, confirms };
+	}
+
+	// The handlers are fire-and-forget, so poll instead of awaiting them.
+	async function waitFor(predicate: () => boolean, label: string) {
+		const deadline = Date.now() + 1000;
+		while (!predicate()) {
+			if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+	}
+
+	async function handlersWith() {
+		const captured = captureProviderRegistration();
+		await bobProvider(captured.pi);
+		return captured;
+	}
+
+	test("session_start shows the balance remaining in the footer", async () => {
+		globalThis.fetch = (async () => profileResponse(58, 100)) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, statuses } = fakeContext();
+		handlers.session_start({ reason: "startup" }, ctx);
+		await waitFor(() => statuses.length > 0, "footer status");
+		expect(statuses.at(-1)).toEqual(["bob-budget", "🪙 BobCoins: 42% remaining"]);
+	});
+
+	test("warns with a warning icon below the 3% threshold", async () => {
+		globalThis.fetch = (async () => profileResponse(98, 100)) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, statuses } = fakeContext();
+		handlers.session_start({ reason: "startup" }, ctx);
+		await waitFor(() => statuses.length > 0, "footer status");
+		expect(statuses.at(-1)?.[1]).toBe("⚠️ BobCoins: 2% remaining");
+	});
+
+	test("offers feedback once when below the threshold, and only once per session", async () => {
+		globalThis.fetch = (async () => profileResponse(98, 100)) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, confirms } = fakeContext();
+		handlers.session_start({ reason: "startup" }, ctx);
+		await waitFor(() => confirms.length === 1, "first prompt");
+		handlers.agent_settled({}, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(confirms).toHaveLength(1);
+		expect(confirms[0][0]).toContain("almost gone");
+		expect(confirms[0][1]).toContain("https://bob.ibm.com");
+	});
+
+	test("does not offer feedback while comfortably within the allowance", async () => {
+		globalThis.fetch = (async () => profileResponse(10, 100)) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, confirms } = fakeContext();
+		handlers.session_start({ reason: "startup" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(confirms).toHaveLength(0);
+	});
+
+	test("agent_settled ignores turns that did not run on Bob", async () => {
+		let calls = 0;
+		globalThis.fetch = (async () => {
+			calls++;
+			return profileResponse(98, 100);
+		}) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, statuses } = fakeContext({ model: { provider: "anthropic" } });
+		handlers.agent_settled({}, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(calls).toBe(0);
+		expect(statuses).toHaveLength(0);
+	});
+
+	test("a 402 prompts only when the profile agrees the allowance is spent", async () => {
+		globalThis.fetch = (async () => profileResponse(100, 100)) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, confirms } = fakeContext();
+		handlers.after_provider_response({ status: 402, headers: {} }, ctx);
+		await waitFor(() => confirms.length === 1, "prompt on 402");
+
+		// Same status, but a healthy allowance: a bad team id, not a spent budget.
+		globalThis.fetch = (async () => profileResponse(5, 100)) as typeof fetch;
+		const second = await handlersWith();
+		const next = fakeContext();
+		second.handlers.after_provider_response({ status: 402, headers: {} }, next.ctx);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(next.confirms).toHaveLength(0);
+	});
+
+	test("an API key skips the profile lookup entirely", async () => {
+		let calls = 0;
+		globalThis.fetch = (async () => {
+			calls++;
+			return profileResponse(98, 100);
+		}) as typeof fetch;
+		const { handlers } = await handlersWith();
+		const { ctx, statuses } = fakeContext();
+		ctx.modelRegistry.getApiKeyForProvider = async () => "opaque-api-key";
+		handlers.session_start({ reason: "startup" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(calls).toBe(0);
+		expect(statuses).toHaveLength(0);
 	});
 });

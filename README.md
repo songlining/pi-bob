@@ -185,7 +185,9 @@ On SSO credentials the extension also reads your monthly allowance from `/admin/
 ⚠️ BobCoins: exhausted (101/100)
 ```
 
-The percentage is `floor(100 - usage / budget_limit * 100)`, matching Bob IDE. Below **3%** — the threshold where the IDE turns its badge red — the extension offers to open the Bob feedback page once per session, because Bob rewards feedback with extra credits. A `402` from the inference endpoint triggers the same prompt with the real numbers.
+The percentage is `floor(100 - usage / budget_limit * 100)`, matching Bob IDE. Below **3%** — the threshold where the IDE turns its badge red — the extension asks once per session whether to open the Bob feedback page, because Bob rewards feedback with extra credits. Declining is remembered for that session; a new session asks again if you are still low.
+
+A `402` from the inference endpoint refreshes the footer immediately instead of waiting for the next turn. It only prompts when the profile agrees the allowance is actually short, since Bob returns `402` for a bad `x-team-id` too. On `pi-ai` before 1.6.1 a failed request never reaches an extension, so there the `402` path adds nothing and the per-turn check above is what catches a low balance — the feature does not depend on it.
 
 The balance is display-only: it never gates a request, and a failed lookup is silent. API-key credentials skip it, since `/admin/v1/profile` expects an SSO bearer token.
 

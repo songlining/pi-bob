@@ -11,7 +11,7 @@ import type {
 import { anthropicMessagesApi, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { exec } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
@@ -107,6 +107,18 @@ const CATALOG_CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
 const CATALOG_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
 const SUPPORTED_APIS = new Set<CompatibleApi>(["openai-completions", "openai-responses", "anthropic-messages"]);
 
+// Open a URL in the default browser without a shell, so the URL stays inert argv no
+// matter what it contains. Matches how pi itself launches a browser.
+function openInBrowser(url: string): void {
+	const [command, args]: [string, string[]] =
+		process.platform === "darwin"
+			? ["open", [url]]
+			: process.platform === "win32"
+				? ["rundll32", ["url.dll,FileProtocolHandler", url]]
+				: ["xdg-open", [url]];
+	spawn(command, args, { stdio: "ignore", detached: true }).on("error", () => undefined).unref();
+}
+
 // Bob bills a flat Bobcoin rate per route: credits == rate * (prompt + completion)
 // tokens / 1e6, with no discount for cache reads or writes (measured 2026-10-11 on
 // bobshell@2.0.6, exact to 4dp from 254 to 9,780 input tokens). Bobcoins are IBM's
@@ -128,8 +140,7 @@ const CREDITS_PER_MILLION: Record<string, number> = {
 	"openai/gpt-oss-20b": 0,
 };
 
-function env(name: string): string | undefined {
-	const value = process.env[name]?.trim();
+function env(name: string): string | undefined {	const value = process.env[name]?.trim();
 	return value ? value : undefined;
 }
 
@@ -759,7 +770,9 @@ export async function fetchBobBudget(
 			const budgetLimit = typeof team.budget_limit === "number" && team.budget_limit > 0
 				? team.budget_limit
 				: undefined;
-			const percentage = budgetLimit ? Math.floor(100 - (usage / budgetLimit) * 100) : 100;
+			// The epsilon stops a float artefact (0.55/1 * 100 = 55.00000000000001) from
+			// flooring an exact 45% down to 44%.
+			const percentage = budgetLimit ? Math.floor(((budgetLimit - usage) / budgetLimit) * 100 + 1e-9) : 100;
 			bobLog(`budget fetch ok: usage=${usage}, limit=${budgetLimit ?? "unlimited"}, pct=${percentage}%`);
 			return { percentage, usage, budgetLimit };
 		}
@@ -1227,56 +1240,68 @@ export default async function (pi: ExtensionAPI) {
 	//   (matches nJn in the IDE which fires on every 402 from the gateway).
 	let feedbackPromptFired = false;
 
-	const refreshBudgetFooter = ({ ui, modelRegistry }: ExtensionContext) =>
+	const footerText = ({ percentage, usage, budgetLimit }: BobBudget) => {
+		const limit = budgetLimit !== undefined ? `${budgetLimit}` : "unlimited";
+		if (percentage <= 0) return `⚠️ BobCoins: exhausted (${usage}/${limit})`;
+		return `${percentage < BUDGET_WARN_THRESHOLD ? "⚠️" : "🪙"} BobCoins: ${percentage}% remaining`;
+	};
+
+	const readBudget = async (modelRegistry: ExtensionContext["modelRegistry"]) => {
+		const token = await modelRegistry.getApiKeyForProvider(PROVIDER_ID).catch(() => undefined)
+			?? configuredApiKey()?.value;
+		// /admin/v1/profile needs an SSO bearer token; an API key is not a JWT.
+		if (!token || !jwtPayload(token)) return undefined;
+		return fetchBobBudget(token, resolveRoutingPair(settings, undefined));
+	};
+
+	// Ask once per session whether to open the Bob feedback page. Bob rewards feedback
+	// with extra credits, which is the only user-side way to top a spent allowance up.
+	const offerFeedback = async (ui: ExtensionContext["ui"], budget: BobBudget) => {
+		if (feedbackPromptFired) return;
+		feedbackPromptFired = true;
+		const limit = budget.budgetLimit !== undefined ? `${budget.budgetLimit}` : "unknown";
+		const title = `⚠️ BobCoin budget almost gone (${budget.usage}/${limit})`;
+		const message = `${title}\n\nGive feedback on Bob's performance and you'll be rewarded with extra credits. Open ${BOB_FEEDBACK_URL} now?`;
+		// A timeout keeps an unanswered RPC dialog from holding a pending promise all session.
+		if (await ui.confirm(title, message, { timeout: 60_000 }).catch(() => false)) {
+			openInBrowser(BOB_FEEDBACK_URL);
+		}
+	};
+
+	// Footer balance, refreshed at session start and after each turn. Also the only place
+	// the low-budget prompt can fire on older pi versions, where a 402 never reaches an
+	// extension (pi-ai before 1.6.1 reports no response for a failed request).
+	const refreshBudget = ({ ui, modelRegistry }: ExtensionContext) =>
 		(async () => {
-			const token = await modelRegistry.getApiKeyForProvider(PROVIDER_ID).catch(() => undefined)
-				?? configuredApiKey()?.value;
-			if (!token || !jwtPayload(token)) return;
-			const pair = resolveRoutingPair(settings, undefined);
-			const budget = await fetchBobBudget(token, pair);
+			const budget = await readBudget(modelRegistry);
 			if (!budget) return;
-			const { percentage: pct, usage, budgetLimit } = budget;
-			const limitLabel = budgetLimit !== undefined ? `${budgetLimit}` : "unlimited";
-			const footerText = pct <= 0
-				? `⚠️ BobCoins: exhausted (${usage}/${limitLabel})`
-				: pct < BUDGET_WARN_THRESHOLD
-					? `⚠️ BobCoins: ${pct}% remaining`
-					: `🪙 BobCoins: ${pct}% remaining`;
-			ui.setStatus("bob-budget", footerText);
+			ui.setStatus("bob-budget", footerText(budget));
+			if (budget.percentage < BUDGET_WARN_THRESHOLD) await offerFeedback(ui, budget);
 		})().catch(() => undefined);
 
 	pi.on("session_start", (_event, ctx) => {
 		if (!ctx.hasUI) return;
 		feedbackPromptFired = false;
-		void refreshBudgetFooter(ctx);
+		void refreshBudget(ctx);
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
 		// Only when Bob is the active provider; otherwise the profile call is wasted.
 		if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
-		void refreshBudgetFooter(ctx);
+		void refreshBudget(ctx);
 	});
 
 	pi.on("after_provider_response", (event, ctx) => {
-		// 402 from Bob means the monthly Bobcoin allowance is spent. Other providers
-		// (and other 402 causes) must not trigger a Bobcoin prompt.
+		// A 402 from Bob usually means the monthly allowance is spent, but a bad
+		// x-team-id returns the same status, so let the profile decide.
 		if (event.status !== 402) return;
-		if (!ctx.hasUI || feedbackPromptFired || ctx.model?.provider !== PROVIDER_ID) return;
-		feedbackPromptFired = true;
+		if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
 		const { ui, modelRegistry } = ctx;
 		void (async () => {
-			const token = await modelRegistry.getApiKeyForProvider(PROVIDER_ID).catch(() => undefined)
-				?? configuredApiKey()?.value;
-			if (!token || !jwtPayload(token)) return;
-			const pair = resolveRoutingPair(settings, undefined);
-			const budget = await fetchBobBudget(token, pair);
-			const { usage, budgetLimit } = budget ?? {};
-			const limitLabel = budgetLimit !== undefined ? `${budgetLimit}` : "unknown";
-			const title = `⚠️ BobCoin budget exhausted (${usage ?? "?"}/${limitLabel})`;
-			const prompt = `${title}\n\nGive feedback on Bob’s performance and you’ll be rewarded with extra credits. Open ${BOB_FEEDBACK_URL} now?`;
-			if (await ui.confirm(title, prompt)) {
-				exec(`open ${JSON.stringify(BOB_FEEDBACK_URL)}`);
-			}
+			const budget = await readBudget(modelRegistry);
+			if (!budget) return;
+			ui.setStatus("bob-budget", footerText(budget));
+			if (budget.percentage < BUDGET_WARN_THRESHOLD) await offerFeedback(ui, budget);
 		})().catch(() => undefined);
 	});
 }
