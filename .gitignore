@@ -1,3 +1,4 @@
 node_modules/
 docs/PLAN.md
 docs/bob-shell-request-signing.md
+coverage/

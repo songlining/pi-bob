@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createServer as createNetServer } from "node:net";
 import bobProvider, {
 	applyBobAuthHeaders,
+	browserCommand,
 	buildModels,
 	fetchBobBudget,
 	fetchBobRoutingPair,
@@ -892,7 +893,7 @@ describe("provider discovery", () => {
 		expect(pair).toEqual({ instanceId: "inst-active", teamId: "team-active" });
 	});
 
-	test("fetchBobRoutingPair skips instances with no team and returns undefined when nothing valid", async () => {
+	test("fetchBobRoutingPair keeps an active instance that has no team", async () => {
 		globalThis.fetch = (async () =>
 			new Response(
 				JSON.stringify({ instances: [{ instance_id: "inst-1", instance_status: "active", teams: [] }] }),
@@ -901,6 +902,45 @@ describe("provider discovery", () => {
 		console.warn = () => {};
 		const pair = await fetchBobRoutingPair("test-token");
 		expect(pair).toEqual({ instanceId: "inst-1" });
+	});
+
+	test("fetchBobRoutingPair returns undefined when no instance is active", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [
+						{ instance_id: "inst-1", instance_status: "suspended", teams: [{ id: "t" }] },
+						{ instance_id: "inst-2", instance_status: "deleted", teams: [{ id: "t" }] },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		console.warn = () => {};
+		expect(await fetchBobRoutingPair("test-token")).toBeUndefined();
+	});
+
+	test("fetchBobRoutingPair requests the profile endpoint with a GET and a bearer token", async () => {
+		let request: Request | undefined;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			request = new Request(input, init);
+			return new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t" }] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		}) as typeof fetch;
+		await fetchBobRoutingPair("routing-token");
+		expect(new URL(request!.url).pathname).toBe("/admin/v1/profile");
+		expect(request!.method).toBe("GET");
+		expect(request!.headers.get("authorization")).toBe("Bearer routing-token");
+		expect(request!.headers.get("user-agent")).toContain("pi-bob/");
+	});
+
+	test("fetchBobRoutingPair returns undefined when the request throws", async () => {
+		globalThis.fetch = (async () => {
+			throw new Error("connection reset");
+		}) as typeof fetch;
+		console.warn = () => {};
+		expect(await fetchBobRoutingPair("test-token")).toBeUndefined();
 	});
 
 	test("fetchBobRoutingPair returns undefined on a non-200 response", async () => {
@@ -1022,6 +1062,93 @@ describe("provider discovery", () => {
 		expect(budget).toBeUndefined();
 	});
 
+	test("fetchBobBudget requests the profile endpoint with a GET and a bearer token", async () => {
+		let request: Request | undefined;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			request = new Request(input, init);
+			return new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 5, budget_limit: 100 }] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		}) as typeof fetch;
+		await fetchBobBudget("budget-token");
+		expect(request).toBeDefined();
+		expect(new URL(request!.url).pathname).toBe("/admin/v1/profile");
+		expect(request!.method).toBe("GET");
+		expect(request!.headers.get("authorization")).toBe("Bearer budget-token");
+		expect(request!.headers.get("accept")).toBe("application/json");
+		// Cloudflare answers a request with no User-Agent with a 403 HTML page.
+		expect(request!.headers.get("user-agent")).toContain("pi-bob/");
+		expect(new URL(request!.url).origin).toBe("https://api.us-east.bob.ibm.com");
+	});
+
+	test("fetchBobBudget ignores a team whose usage is not a number", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: "7", budget_limit: 100 }] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		expect(await fetchBobBudget("test-token")).toBeUndefined();
+	});
+
+	test("fetchBobBudget returns undefined when the instance has no teams", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		expect(await fetchBobBudget("test-token")).toBeUndefined();
+	});
+
+	test("fetchBobBudget returns undefined when the routing pair's instance is absent", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 5, budget_limit: 100 }] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		expect(await fetchBobBudget("test-token", { instanceId: "other" })).toBeUndefined();
+	});
+
+	test("fetchBobBudget returns undefined when the body carries no instances array", async () => {
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ user_id: "u" }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			})) as typeof fetch;
+		expect(await fetchBobBudget("test-token")).toBeUndefined();
+	});
+
+	test("fetchBobBudget reports 100% remaining for zero usage and treats a zero limit as unlimited", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 0, budget_limit: 0 }] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		expect(await fetchBobBudget("test-token")).toEqual({ percentage: 100, usage: 0, budgetLimit: undefined });
+	});
+
+	test("fetchBobBudget swallows a thrown request", async () => {
+		globalThis.fetch = (async () => {
+			throw new Error("connection reset");
+		}) as typeof fetch;
+		expect(await fetchBobBudget("test-token")).toBeUndefined();
+	});
+
+	test("fetchBobBudget abandons a stalled profile request on its timeout", async () => {
+		process.env.IBM_BOB_PROFILE_FETCH_TIMEOUT_MS = "5";
+		let aborted = false;
+		globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+			new Promise((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => {
+					aborted = true;
+					reject(new Error("aborted"));
+				});
+			})) as typeof fetch;
+		expect(await fetchBobBudget("test-token")).toBeUndefined();
+		// Prove the abort fired, not that some unrelated error returned undefined.
+		expect(aborted).toBe(true);
+	});
+
 	test("env vars win over profile-discovered routing pair in modifyModels", async () => {
 		process.env.IBM_BOB_INSTANCE_ID = "env-instance";
 		process.env.IBM_BOB_TEAM_ID = "env-team";
@@ -1087,132 +1214,346 @@ describe("provider discovery", () => {
 describe("budget footer and feedback prompt", () => {
 	const jwt = `header.${Buffer.from(JSON.stringify({ exp: 2_000_000_000 })).toString("base64url")}.signature`;
 
-	function profileResponse(usage: number, budgetLimit: number) {
-		return new Response(
+	const profile = (team: Record<string, unknown>) =>
+		new Response(
 			JSON.stringify({
-				instances: [{ instance_id: "inst-1", instance_status: "active", teams: [{ id: "team-1", usage, budget_limit: budgetLimit }] }],
+				instances: [{ instance_id: "inst-1", instance_status: "active", teams: [{ id: "team-1", ...team }] }],
 			}),
 			{ status: 200, headers: { "Content-Type": "application/json" } },
 		);
-	}
 
-	function fakeContext(overrides: { model?: unknown } = {}) {
-		const statuses: Array<[string, string | undefined]> = [];
-		const confirms: Array<[string, string]> = [];
+	const context = (overrides: { model?: unknown; confirm?: boolean; hasUI?: boolean } = {}) => {
+		const statuses: string[] = [];
+		const confirms: Array<{ title: string; message: string; options: unknown }> = [];
 		const ctx = {
-			hasUI: true,
-			model: overrides.model === undefined ? { provider: "ibm-bob" } : overrides.model,
+			hasUI: overrides.hasUI ?? true,
+			mode: "tui",
+			model: "model" in overrides ? overrides.model : { provider: "ibm-bob" },
 			ui: {
-				setStatus: (key: string, text: string | undefined) => statuses.push([key, text]),
-				confirm: async (title: string, message: string) => {
-					confirms.push([title, message]);
-					return false;
+				setStatus: (_key: string, text: string | undefined) => statuses.push(text ?? ""),
+				confirm: async (title: string, message: string, options?: unknown) => {
+					confirms.push({ title, message, options });
+					return overrides.confirm ?? false;
 				},
 			},
-			modelRegistry: {
-				getApiKeyForProvider: async () => jwt,
-			},
+			modelRegistry: { getApiKeyForProvider: async () => jwt },
 		};
 		return { ctx, statuses, confirms };
-	}
+	};
 
-	// The handlers are fire-and-forget, so poll instead of awaiting them.
-	async function waitFor(predicate: () => boolean, label: string) {
+	// Handlers are fire-and-forget, so wait on the observable effect instead of sleeping.
+	async function settle(statuses: string[], confirms: unknown[], label: string) {
 		const deadline = Date.now() + 1000;
-		while (!predicate()) {
-			if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+		const before = confirms.length;
+		while (confirms.length === before) {
 			await new Promise((resolve) => setTimeout(resolve, 5));
+			// A handler that finishes without prompting still updates the footer first.
+			if (statuses.length > 0 && Date.now() > deadline - 900) break;
+			if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
 		}
 	}
 
-	async function handlersWith() {
+	async function handlers() {
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
-		return captured;
+		return captured.handlers;
 	}
 
-	test("session_start shows the balance remaining in the footer", async () => {
-		globalThis.fetch = (async () => profileResponse(58, 100)) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, statuses } = fakeContext();
-		handlers.session_start({ reason: "startup" }, ctx);
-		await waitFor(() => statuses.length > 0, "footer status");
-		expect(statuses.at(-1)).toEqual(["bob-budget", "🪙 BobCoins: 42% remaining"]);
+	// Counts profile requests so a guard test can prove nothing was fetched.
+	function countingFetch(team: Record<string, unknown>) {
+		const requests: string[] = [];
+		const fetchFn = (async (input: string | URL | Request) => {
+			requests.push(String(input));
+			return profile(team);
+		}) as typeof fetch;
+		globalThis.fetch = fetchFn;
+		return requests;
+	}
+
+	test("shows the balance remaining in the footer", async () => {
+		globalThis.fetch = (async () => profile({ usage: 58, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle(statuses, [], "footer status");
+		expect(statuses).toEqual(["🪙 BobCoins: 42% remaining"]);
 	});
 
-	test("warns with a warning icon below the 3% threshold", async () => {
-		globalThis.fetch = (async () => profileResponse(98, 100)) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, statuses } = fakeContext();
-		handlers.session_start({ reason: "startup" }, ctx);
-		await waitFor(() => statuses.length > 0, "footer status");
-		expect(statuses.at(-1)?.[1]).toBe("⚠️ BobCoins: 2% remaining");
+	test("warns below the 3% threshold", async () => {
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle(statuses, [], "footer status");
+		expect(statuses).toEqual(["⚠️ BobCoins: 2% remaining"]);
 	});
 
-	test("offers feedback once when below the threshold, and only once per session", async () => {
-		globalThis.fetch = (async () => profileResponse(98, 100)) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, confirms } = fakeContext();
-		handlers.session_start({ reason: "startup" }, ctx);
-		await waitFor(() => confirms.length === 1, "first prompt");
-		handlers.agent_settled({}, ctx);
-		await new Promise((resolve) => setTimeout(resolve, 30));
-		expect(confirms).toHaveLength(1);
-		expect(confirms[0][0]).toContain("almost gone");
-		expect(confirms[0][1]).toContain("https://bob.ibm.com");
+	test("reports an exhausted allowance with the raw figures", async () => {
+		globalThis.fetch = (async () => profile({ usage: 110, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle(statuses, [], "footer status");
+		expect(statuses).toEqual(["⚠️ BobCoins: exhausted (110/100)"]);
 	});
 
-	test("does not offer feedback while comfortably within the allowance", async () => {
-		globalThis.fetch = (async () => profileResponse(10, 100)) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, confirms } = fakeContext();
-		handlers.session_start({ reason: "startup" }, ctx);
-		await new Promise((resolve) => setTimeout(resolve, 30));
+	test("exactly 3% is healthy, not low, and does not prompt", async () => {
+		globalThis.fetch = (async () => profile({ usage: 97, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses, confirms } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle(statuses, confirms, "footer status");
+		expect(statuses).toEqual(["🪙 BobCoins: 3% remaining"]);
 		expect(confirms).toHaveLength(0);
 	});
 
+	test("offers feedback below the threshold, once per session", async () => {
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, confirms } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle([], confirms, "first prompt");
+		expect(confirms).toHaveLength(1);
+		expect(confirms[0].title).toContain("almost gone");
+		expect(confirms[0].message).toContain("https://bob.ibm.com");
+		expect(confirms[0].options).toEqual({ timeout: 60_000 });
+
+		// A later turn must not ask again within the same session.
+		h.agent_settled({}, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		expect(confirms).toHaveLength(1);
+	});
+
+	test("asks again in a new session, because the one-shot flag is reset", async () => {
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, confirms } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle([], confirms, "first prompt");
+		h.session_start({ reason: "new" }, ctx);
+		await settle([], confirms, "prompt after the new session");
+		expect(confirms).toHaveLength(2);
+	});
+
+	test("does not prompt while comfortably within the allowance", async () => {
+		const requests = countingFetch({ usage: 10, budget_limit: 100 });
+		const h = await handlers();
+		const { ctx, statuses, confirms } = context();
+		h.session_start({ reason: "startup" }, ctx);
+		await settle(statuses, confirms, "footer status");
+		expect(requests).toHaveLength(1);
+		expect(statuses).toEqual(["🪙 BobCoins: 90% remaining"]);
+		expect(confirms).toHaveLength(0);
+	});
+
+	test("a 402 refreshes the footer and prompts when the allowance is spent", async () => {
+		globalThis.fetch = (async () => profile({ usage: 100, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses, confirms } = context();
+		h.after_provider_response({ status: 402, headers: {} }, ctx);
+		await settle(statuses, confirms, "prompt on 402");
+		expect(statuses).toEqual(["⚠️ BobCoins: exhausted (100/100)"]);
+		expect(confirms).toHaveLength(1);
+	});
+
+	test("a 402 stays silent when the profile shows a healthy allowance", async () => {
+		// A bad x-team-id also returns 402; the profile is what decides.
+		const requests = countingFetch({ usage: 5, budget_limit: 100 });
+		const h = await handlers();
+		const { ctx, statuses, confirms } = context();
+		h.after_provider_response({ status: 402, headers: {} }, ctx);
+		await settle(statuses, confirms, "footer refresh");
+		expect(requests).toHaveLength(1);
+		expect(statuses).toEqual(["🪙 BobCoins: 95% remaining"]);
+		expect(confirms).toHaveLength(0);
+	});
+
+	test("ignores every non-402 response without touching the profile", async () => {
+		for (const status of [200, 201, 401, 403, 429, 500, 503]) {
+			const requests = countingFetch({ usage: 98, budget_limit: 100 });
+			const h = await handlers();
+			const { ctx, statuses, confirms } = context();
+			h.after_provider_response({ status, headers: {} }, ctx);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(requests).toHaveLength(0);
+			expect(statuses).toHaveLength(0);
+			expect(confirms).toHaveLength(0);
+		}
+	});
+
+	test("a 402 from another provider or with no model never prompts", async () => {
+		for (const model of [{ provider: "anthropic" }, undefined]) {
+			const requests = countingFetch({ usage: 98, budget_limit: 100 });
+			const h = await handlers();
+			const { ctx, statuses, confirms } = context({ model });
+			h.after_provider_response({ status: 402, headers: {} }, ctx);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(requests).toHaveLength(0);
+			expect(statuses).toHaveLength(0);
+			expect(confirms).toHaveLength(0);
+		}
+	});
+
 	test("agent_settled ignores turns that did not run on Bob", async () => {
-		let calls = 0;
-		globalThis.fetch = (async () => {
-			calls++;
-			return profileResponse(98, 100);
-		}) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, statuses } = fakeContext({ model: { provider: "anthropic" } });
-		handlers.agent_settled({}, ctx);
-		await new Promise((resolve) => setTimeout(resolve, 30));
-		expect(calls).toBe(0);
+		const requests = countingFetch({ usage: 98, budget_limit: 100 });
+		const h = await handlers();
+		const { ctx, statuses } = context({ model: { provider: "anthropic" } });
+		h.agent_settled({}, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(requests).toHaveLength(0);
 		expect(statuses).toHaveLength(0);
 	});
 
-	test("a 402 prompts only when the profile agrees the allowance is spent", async () => {
-		globalThis.fetch = (async () => profileResponse(100, 100)) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, confirms } = fakeContext();
-		handlers.after_provider_response({ status: 402, headers: {} }, ctx);
-		await waitFor(() => confirms.length === 1, "prompt on 402");
+	test("agent_settled refreshes the footer when the turn ran on Bob", async () => {
+		globalThis.fetch = (async () => profile({ usage: 20, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses } = context();
+		h.agent_settled({}, ctx);
+		await settle(statuses, [], "footer status");
+		expect(statuses).toEqual(["🪙 BobCoins: 80% remaining"]);
+	});
 
-		// Same status, but a healthy allowance: a bad team id, not a spent budget.
-		globalThis.fetch = (async () => profileResponse(5, 100)) as typeof fetch;
-		const second = await handlersWith();
-		const next = fakeContext();
-		second.handlers.after_provider_response({ status: 402, headers: {} }, next.ctx);
+	test("every handler is inert without a dialog-capable UI", async () => {
+		const requests = countingFetch({ usage: 98, budget_limit: 100 });
+		const h = await handlers();
+		const { ctx, statuses, confirms } = context({ hasUI: false });
+		h.session_start({ reason: "startup" }, ctx);
+		h.agent_settled({}, ctx);
+		h.after_provider_response({ status: 402, headers: {} }, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 30));
-		expect(next.confirms).toHaveLength(0);
+		expect(requests).toHaveLength(0);
+		expect(statuses).toHaveLength(0);
+		expect(confirms).toHaveLength(0);
 	});
 
 	test("an API key skips the profile lookup entirely", async () => {
-		let calls = 0;
-		globalThis.fetch = (async () => {
-			calls++;
-			return profileResponse(98, 100);
-		}) as typeof fetch;
-		const { handlers } = await handlersWith();
-		const { ctx, statuses } = fakeContext();
+		const requests = countingFetch({ usage: 98, budget_limit: 100 });
+		const h = await handlers();
+		const { ctx, statuses } = context();
 		ctx.modelRegistry.getApiKeyForProvider = async () => "opaque-api-key";
-		handlers.session_start({ reason: "startup" }, ctx);
+		h.session_start({ reason: "startup" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(requests).toHaveLength(0);
+		expect(statuses).toHaveLength(0);
+	});
+
+	test("a failing dialog leaves the footer intact and is not retried", async () => {
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, confirms } = context();
+		ctx.ui.confirm = async (title: string, message: string, options?: unknown) => {
+			confirms.push({ title, message, options });
+			throw new Error("dialog closed");
+		};
+		h.session_start({ reason: "startup" }, ctx);
+		await settle([], confirms, "prompt attempt");
+		h.agent_settled({}, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		expect(confirms).toHaveLength(1);
+	});
+
+	test("a failed profile lookup leaves no footer and does not throw", async () => {
+		globalThis.fetch = (async () => new Response("nope", { status: 500 })) as typeof fetch;
+		const h = await handlers();
+		const { ctx, statuses, confirms } = context();
+		h.session_start({ reason: "startup" }, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 30));
-		expect(calls).toBe(0);
+		expect(statuses).toHaveLength(0);
+		expect(confirms).toHaveLength(0);
+	});
+
+	test("overlapping 402 and turn-end refreshes prompt only once", async () => {
+		let resolveFetch: (() => void) | undefined;
+		globalThis.fetch = (async () => {
+			await new Promise<void>((resolve) => {
+				resolveFetch = resolve;
+			});
+			return profile({ usage: 98, budget_limit: 100 });
+		}) as typeof fetch;
+		const h = await handlers();
+		const { ctx, confirms } = context();
+		h.after_provider_response({ status: 402, headers: {} }, ctx);
+		h.agent_settled({}, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		resolveFetch?.();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		expect(confirms).toHaveLength(1);
+	});
+});
+
+describe("browser launch", () => {
+	test("builds a shell-free argv for each desktop platform", () => {
+		expect(browserCommand("https://bob.ibm.com", "darwin")).toEqual(["open", ["https://bob.ibm.com"]]);
+		expect(browserCommand("https://bob.ibm.com", "win32")).toEqual([
+			"rundll32",
+			["url.dll,FileProtocolHandler", "https://bob.ibm.com"],
+		]);
+		expect(browserCommand("https://bob.ibm.com", "linux")).toEqual(["xdg-open", ["https://bob.ibm.com"]]);
+	});
+});
+
+describe("budget arithmetic", () => {
+	// Guards the float epsilon: 0.55 / 1 * 100 is 55.00000000000001, so the naive
+	// floor(100 - x) reports 44% where the true remainder is 45%.
+	test("a fractional usage that lands on an exact percentage is not floored down", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 0.55, budget_limit: 1 }] }],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		expect((await fetchBobBudget("test-token"))?.percentage).toBe(45);
+	});
+
+	test("an over-budget account reports the exact negative remainder", async () => {
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 110, budget_limit: 100 }] }],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			)) as typeof fetch;
+		expect((await fetchBobBudget("test-token"))?.percentage).toBe(-10);
+	});
+});
+
+describe("session teardown", () => {
+	const jwt = `header.${Buffer.from(JSON.stringify({ exp: 2_000_000_000 })).toString("base64url")}.signature`;
+
+	test("a lookup that outlives its session writes nothing into the next one", async () => {
+		// pi hands out a context whose accessors throw once the session is replaced.
+		const statuses: string[] = [];
+		let torn = false;
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			model: { provider: "ibm-bob" },
+			get ui() {
+				if (torn) throw new Error("extension context is no longer active");
+				return {
+					setStatus: (_key: string, text: string | undefined) => statuses.push(text ?? ""),
+					confirm: async () => {
+						throw new Error("must not prompt a dead session");
+					},
+				};
+			},
+			modelRegistry: { getApiKeyForProvider: async () => jwt },
+		};
+
+		globalThis.fetch = (async () => {
+			// The user switches sessions while the profile request is in flight.
+			torn = true;
+			return new Response(
+				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 98, budget_limit: 100 }] }] }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		}) as typeof fetch;
+
+		const captured = captureProviderRegistration();
+		await bobProvider(captured.pi);
+		captured.handlers.session_start({ reason: "startup" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 40));
 		expect(statuses).toHaveLength(0);
 	});
 });

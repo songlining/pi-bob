@@ -107,16 +107,16 @@ const CATALOG_CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
 const CATALOG_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
 const SUPPORTED_APIS = new Set<CompatibleApi>(["openai-completions", "openai-responses", "anthropic-messages"]);
 
-// Open a URL in the default browser without a shell, so the URL stays inert argv no
-// matter what it contains. Matches how pi itself launches a browser.
+// Build the argv that opens a URL in the default browser. Split out from the spawn so the
+// platform branches stay testable. No shell is involved, so the URL is always inert argv.
+export function browserCommand(url: string, platform: string = process.platform): [string, string[]] {
+	if (platform === "darwin") return ["open", [url]];
+	if (platform === "win32") return ["rundll32", ["url.dll,FileProtocolHandler", url]];
+	return ["xdg-open", [url]];
+}
+
 function openInBrowser(url: string): void {
-	const [command, args]: [string, string[]] =
-		process.platform === "darwin"
-			? ["open", [url]]
-			: process.platform === "win32"
-				? ["rundll32", ["url.dll,FileProtocolHandler", url]]
-				: ["xdg-open", [url]];
-	spawn(command, args, { stdio: "ignore", detached: true }).on("error", () => undefined).unref();
+	spawn(...browserCommand(url), { stdio: "ignore", detached: true }).on("error", () => undefined).unref();
 }
 
 // Bob bills a flat Bobcoin rate per route: credits == rate * (prompt + completion)
@@ -1256,14 +1256,14 @@ export default async function (pi: ExtensionAPI) {
 
 	// Ask once per session whether to open the Bob feedback page. Bob rewards feedback
 	// with extra credits, which is the only user-side way to top a spent allowance up.
-	const offerFeedback = async (ui: ExtensionContext["ui"], budget: BobBudget) => {
+	const offerFeedback = async (ctx: ExtensionContext, budget: BobBudget) => {
 		if (feedbackPromptFired) return;
 		feedbackPromptFired = true;
 		const limit = budget.budgetLimit !== undefined ? `${budget.budgetLimit}` : "unknown";
 		const title = `⚠️ BobCoin budget almost gone (${budget.usage}/${limit})`;
 		const message = `${title}\n\nGive feedback on Bob's performance and you'll be rewarded with extra credits. Open ${BOB_FEEDBACK_URL} now?`;
 		// A timeout keeps an unanswered RPC dialog from holding a pending promise all session.
-		if (await ui.confirm(title, message, { timeout: 60_000 }).catch(() => false)) {
+		if (await ctx.ui.confirm(title, message, { timeout: 60_000 }).catch(() => false)) {
 			openInBrowser(BOB_FEEDBACK_URL);
 		}
 	};
@@ -1271,12 +1271,14 @@ export default async function (pi: ExtensionAPI) {
 	// Footer balance, refreshed at session start and after each turn. Also the only place
 	// the low-budget prompt can fire on older pi versions, where a 402 never reaches an
 	// extension (pi-ai before 1.6.1 reports no response for a failed request).
-	const refreshBudget = ({ ui, modelRegistry }: ExtensionContext) =>
+	// ctx.ui is re-read after the await on purpose: pi replaces the context when a session
+	// is switched, and the stale one throws, so a slow lookup cannot write into the next one.
+	const refreshBudget = (ctx: ExtensionContext) =>
 		(async () => {
-			const budget = await readBudget(modelRegistry);
+			const budget = await readBudget(ctx.modelRegistry);
 			if (!budget) return;
-			ui.setStatus("bob-budget", footerText(budget));
-			if (budget.percentage < BUDGET_WARN_THRESHOLD) await offerFeedback(ui, budget);
+			ctx.ui.setStatus("bob-budget", footerText(budget));
+			if (budget.percentage < BUDGET_WARN_THRESHOLD) await offerFeedback(ctx, budget);
 		})().catch(() => undefined);
 
 	pi.on("session_start", (_event, ctx) => {
@@ -1296,12 +1298,6 @@ export default async function (pi: ExtensionAPI) {
 		// x-team-id returns the same status, so let the profile decide.
 		if (event.status !== 402) return;
 		if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
-		const { ui, modelRegistry } = ctx;
-		void (async () => {
-			const budget = await readBudget(modelRegistry);
-			if (!budget) return;
-			ui.setStatus("bob-budget", footerText(budget));
-			if (budget.percentage < BUDGET_WARN_THRESHOLD) await offerFeedback(ui, budget);
-		})().catch(() => undefined);
+		void refreshBudget(ctx);
 	});
 }
