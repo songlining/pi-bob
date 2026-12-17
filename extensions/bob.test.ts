@@ -368,7 +368,7 @@ describe("inference authentication", () => {
 	const ssoToken = `header.${Buffer.from(JSON.stringify({ exp: 2_000_000_000 })).toString("base64url")}.signature`;
 
 	test("rewrites an OpenAI adapter bearer header for an opaque Bob API key", () => {
-		const headers = { authorization: "Bearer selected-api-key" };
+		const headers: Record<string, string | null | undefined> = { authorization: "Bearer selected-api-key" };
 		applyBobAuthHeaders(headers);
 		expect(headers.authorization).toBeNull();
 		expect(headers.Authorization).toBe("Apikey selected-api-key");
@@ -410,13 +410,13 @@ describe("inference authentication", () => {
 			process.env.IBM_BOB_API_KEY = "adapter-test-key";
 			process.env.IBM_BOB_DISCOVER_MODELS = "false";
 			let request: Request | undefined;
-			globalThis.fetch = (async (input, init) => {
+			globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 				request = new Request(input, init);
 				return new Response(JSON.stringify({ error: { message: "expected test stop" } }), {
 					status: 401,
 					headers: { "Content-Type": "application/json" },
 				});
-			}) as typeof fetch;
+			}) as unknown as typeof fetch;
 
 			const captured = captureProviderRegistration();
 			await bobProvider(captured.pi);
@@ -448,14 +448,14 @@ describe("provider discovery", () => {
 		process.env.IBM_BOB_API_KEY = "test-api-key";
 		let requestUrl = "";
 		let requestHeaders: Record<string, string> = {};
-		globalThis.fetch = (async (input, init) => {
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			requestUrl = String(input);
 			requestHeaders = init?.headers as Record<string, string>;
 			return new Response(JSON.stringify(modelInfoPayload()), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
 			});
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
@@ -475,7 +475,7 @@ describe("provider discovery", () => {
 			new Response(JSON.stringify(modelInfoPayload()), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
 		const staleSsoCatalog: BobDiscoveredModel[] = [
@@ -509,7 +509,7 @@ describe("provider discovery", () => {
 			new Response(JSON.stringify(modelInfoPayload()), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
 		const apiKeyModels = captured.registration.models.map((model: any) => ({
@@ -533,7 +533,7 @@ describe("provider discovery", () => {
 			new Response(JSON.stringify(modelInfoPayload()), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
 		expect(captured.registration.apiKey).toBe("$IBM_BOB_KEY");
@@ -543,7 +543,7 @@ describe("provider discovery", () => {
 	test("falls back to configured models when discovery fails without logging terminal controls", async () => {
 		process.env.IBM_BOB_API_KEY = "test-api-key";
 		process.env.IBM_BOB_MODELS = "manual-model";
-		globalThis.fetch = (async () => new Response("unavailable\u001b]52;c;clipboard\u0007", { status: 503 })) as typeof fetch;
+		globalThis.fetch = (async () => new Response("unavailable\u001b]52;c;clipboard\u0007", { status: 503 })) as unknown as typeof fetch;
 		let warning = "";
 		console.warn = (message) => {
 			warning = String(message);
@@ -563,7 +563,7 @@ describe("provider discovery", () => {
 			new Response(JSON.stringify({ data: [{}] }), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		console.warn = () => {};
 
 		const captured = captureProviderRegistration();
@@ -592,10 +592,10 @@ describe("provider discovery", () => {
 	test("falls back after model discovery times out", async () => {
 		process.env.IBM_BOB_API_KEY = "test-api-key";
 		process.env.IBM_BOB_MODEL_DISCOVERY_TIMEOUT_MS = "20";
-		globalThis.fetch = ((_input, init) =>
+		globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
 			new Promise((_resolve, reject) => {
 				init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		console.warn = () => {};
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
@@ -612,7 +612,7 @@ describe("provider discovery", () => {
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 
 		console.warn = () => {};
 		const captured = captureProviderRegistration();
@@ -624,7 +624,7 @@ describe("provider discovery", () => {
 		const port = await availablePort();
 		process.env.IBM_BOB_SSO_PORT = String(port);
 		const calls: string[] = [];
-		globalThis.fetch = (async (input) => {
+		globalThis.fetch = (async (input: string | URL | Request) => {
 			const url = String(input);
 			calls.push(url);
 			if (url.endsWith("/authn/v1/auth/token")) {
@@ -648,7 +648,7 @@ describe("provider discovery", () => {
 				});
 			}
 			throw new Error(`Unexpected mocked request: ${url}`);
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
@@ -677,10 +677,10 @@ describe("provider discovery", () => {
 		const port = await availablePort();
 		process.env.IBM_BOB_SSO_PORT = String(port);
 		let tokenCalls = 0;
-		globalThis.fetch = (async (input) => {
+		globalThis.fetch = (async (input: string | URL | Request) => {
 			if (String(input).endsWith("/authn/v1/auth/token")) tokenCalls++;
 			throw new Error(`Unexpected mocked request: ${String(input)}`);
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
 		let callbackResponse: Promise<Response> | undefined;
@@ -713,10 +713,10 @@ describe("provider discovery", () => {
 
 	test("times out stalled SSO token requests", async () => {
 		process.env.IBM_BOB_TOKEN_REQUEST_TIMEOUT_MS = "20";
-		globalThis.fetch = ((_input, init) =>
+		globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
 			new Promise((_resolve, reject) => {
 				init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
 
@@ -731,7 +731,7 @@ describe("provider discovery", () => {
 
 	test("sanitizes terminal controls in SSO token errors", async () => {
 		globalThis.fetch = (async () =>
-			new Response("denied\u001b]52;c;clipboard\u0007", { status: 503 })) as typeof fetch;
+			new Response("denied\u001b]52;c;clipboard\u0007", { status: 503 })) as unknown as typeof fetch;
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
 
@@ -754,7 +754,7 @@ describe("provider discovery", () => {
 		process.env.IBM_BOB_INSTANCE_ID = "instance-1";
 		process.env.IBM_BOB_TEAM_ID = "team-1";
 		const calls: Array<{ url: string; headers?: Record<string, string> }> = [];
-		globalThis.fetch = (async (input, init) => {
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input);
 			calls.push({ url, headers: init?.headers as Record<string, string> | undefined });
 			if (url.endsWith("/authn/v1/auth/refresh")) {
@@ -768,7 +768,7 @@ describe("provider discovery", () => {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
 			});
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);
@@ -826,7 +826,7 @@ describe("provider discovery", () => {
 	});
 
 	test("preserves the previous SSO catalog when rediscovery fails", async () => {
-		globalThis.fetch = (async (input) => {
+		globalThis.fetch = (async (input: string | URL | Request) => {
 			const url = String(input);
 			if (url.endsWith("/authn/v1/auth/refresh")) {
 				return new Response(JSON.stringify({ token: "fresh-sso-token", expires_in: 3600 }), {
@@ -835,7 +835,7 @@ describe("provider discovery", () => {
 				});
 			}
 			return new Response("unavailable", { status: 503 });
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		console.warn = () => {};
 		const previousCatalog = parseBobModelCatalog(modelInfoPayload());
 		const captured = captureProviderRegistration();
@@ -851,7 +851,7 @@ describe("provider discovery", () => {
 	});
 
 	test("preserves the previous SSO catalog when rediscovery is malformed", async () => {
-		globalThis.fetch = (async (input) => {
+		globalThis.fetch = (async (input: string | URL | Request) => {
 			const url = String(input);
 			if (url.endsWith("/authn/v1/auth/refresh")) {
 				return new Response(JSON.stringify({ token: "fresh-sso-token", expires_in: 3600 }), {
@@ -863,7 +863,7 @@ describe("provider discovery", () => {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
 			});
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		console.warn = () => {};
 		const previousCatalog = parseBobModelCatalog(modelInfoPayload());
 		const captured = captureProviderRegistration();
@@ -888,7 +888,7 @@ describe("provider discovery", () => {
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const pair = await fetchBobRoutingPair("test-token");
 		expect(pair).toEqual({ instanceId: "inst-active", teamId: "team-active" });
 	});
@@ -898,7 +898,7 @@ describe("provider discovery", () => {
 			new Response(
 				JSON.stringify({ instances: [{ instance_id: "inst-1", instance_status: "active", teams: [] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		console.warn = () => {};
 		const pair = await fetchBobRoutingPair("test-token");
 		expect(pair).toEqual({ instanceId: "inst-1" });
@@ -914,7 +914,7 @@ describe("provider discovery", () => {
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		console.warn = () => {};
 		expect(await fetchBobRoutingPair("test-token")).toBeUndefined();
 	});
@@ -927,7 +927,7 @@ describe("provider discovery", () => {
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t" }] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
 			);
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		await fetchBobRoutingPair("routing-token");
 		expect(new URL(request!.url).pathname).toBe("/admin/v1/profile");
 		expect(request!.method).toBe("GET");
@@ -938,13 +938,13 @@ describe("provider discovery", () => {
 	test("fetchBobRoutingPair returns undefined when the request throws", async () => {
 		globalThis.fetch = (async () => {
 			throw new Error("connection reset");
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		console.warn = () => {};
 		expect(await fetchBobRoutingPair("test-token")).toBeUndefined();
 	});
 
 	test("fetchBobRoutingPair returns undefined on a non-200 response", async () => {
-		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
+		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as unknown as typeof fetch;
 		const pair = await fetchBobRoutingPair("test-token");
 		expect(pair).toBeUndefined();
 	});
@@ -962,7 +962,7 @@ describe("provider discovery", () => {
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token");
 		expect(budget).toEqual({ percentage: 91, usage: 9, budgetLimit: 100 });
 	});
@@ -974,7 +974,7 @@ describe("provider discovery", () => {
 					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 97, budget_limit: 100 }] }],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token");
 		expect(budget?.percentage).toBe(3);
 	});
@@ -986,7 +986,7 @@ describe("provider discovery", () => {
 					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 110, budget_limit: 100 }] }],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token");
 		expect(budget?.percentage).toBeLessThan(0);
 	});
@@ -998,7 +998,7 @@ describe("provider discovery", () => {
 					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 50 }] }],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token");
 		expect(budget).toEqual({ percentage: 100, usage: 50, budgetLimit: undefined });
 	});
@@ -1024,7 +1024,7 @@ describe("provider discovery", () => {
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token", { instanceId: "inst-target", teamId: "team-target" });
 		expect(budget).toEqual({ percentage: 95, usage: 5, budgetLimit: 100 });
 	});
@@ -1036,13 +1036,13 @@ describe("provider discovery", () => {
 					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "team-1", usage: 5, budget_limit: 100 }] }],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token", { instanceId: "i", teamId: "team-missing" });
 		expect(budget).toBeUndefined();
 	});
 
 	test("fetchBobBudget returns undefined on a non-200 response", async () => {
-		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
+		globalThis.fetch = (async () => new Response("forbidden", { status: 403 })) as unknown as typeof fetch;
 		console.warn = () => {};
 		const budget = await fetchBobBudget("test-token");
 		expect(budget).toBeUndefined();
@@ -1057,7 +1057,7 @@ describe("provider discovery", () => {
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const budget = await fetchBobBudget("test-token");
 		expect(budget).toBeUndefined();
 	});
@@ -1070,7 +1070,7 @@ describe("provider discovery", () => {
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 5, budget_limit: 100 }] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
 			);
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		await fetchBobBudget("budget-token");
 		expect(request).toBeDefined();
 		expect(new URL(request!.url).pathname).toBe("/admin/v1/profile");
@@ -1087,7 +1087,7 @@ describe("provider discovery", () => {
 			new Response(
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: "7", budget_limit: 100 }] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token")).toBeUndefined();
 	});
 
@@ -1096,7 +1096,7 @@ describe("provider discovery", () => {
 			new Response(
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token")).toBeUndefined();
 	});
 
@@ -1105,7 +1105,7 @@ describe("provider discovery", () => {
 			new Response(
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 5, budget_limit: 100 }] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token", { instanceId: "other" })).toBeUndefined();
 	});
 
@@ -1114,7 +1114,7 @@ describe("provider discovery", () => {
 			new Response(JSON.stringify({ user_id: "u" }), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token")).toBeUndefined();
 	});
 
@@ -1123,14 +1123,14 @@ describe("provider discovery", () => {
 			new Response(
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 0, budget_limit: 0 }] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token")).toEqual({ percentage: 100, usage: 0, budgetLimit: undefined });
 	});
 
 	test("fetchBobBudget swallows a thrown request", async () => {
 		globalThis.fetch = (async () => {
 			throw new Error("connection reset");
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token")).toBeUndefined();
 	});
 
@@ -1143,7 +1143,7 @@ describe("provider discovery", () => {
 					aborted = true;
 					reject(new Error("aborted"));
 				});
-			})) as typeof fetch;
+			})) as unknown as typeof fetch;
 		expect(await fetchBobBudget("test-token")).toBeUndefined();
 		// Prove the abort fired, not that some unrelated error returned undefined.
 		expect(aborted).toBe(true);
@@ -1265,13 +1265,13 @@ describe("budget footer and feedback prompt", () => {
 		const fetchFn = (async (input: string | URL | Request) => {
 			requests.push(String(input));
 			return profile(team);
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		globalThis.fetch = fetchFn;
 		return requests;
 	}
 
 	test("shows the balance remaining in the footer", async () => {
-		globalThis.fetch = (async () => profile({ usage: 58, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 58, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1280,7 +1280,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("warns below the 3% threshold", async () => {
-		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1289,7 +1289,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("reports an exhausted allowance with the raw figures", async () => {
-		globalThis.fetch = (async () => profile({ usage: 110, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 110, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1298,7 +1298,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("exactly 3% is healthy, not low, and does not prompt", async () => {
-		globalThis.fetch = (async () => profile({ usage: 97, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 97, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses, confirms } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1308,7 +1308,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("offers feedback below the threshold, once per session", async () => {
-		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, confirms } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1325,7 +1325,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("asks again in a new session, because the one-shot flag is reset", async () => {
-		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, confirms } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1347,7 +1347,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("a 402 refreshes the footer and prompts when the allowance is spent", async () => {
-		globalThis.fetch = (async () => profile({ usage: 100, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 100, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses, confirms } = context();
 		h.after_provider_response({ status: 402, headers: {} }, ctx);
@@ -1405,7 +1405,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("agent_settled refreshes the footer when the turn ran on Bob", async () => {
-		globalThis.fetch = (async () => profile({ usage: 20, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 20, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses } = context();
 		h.agent_settled({}, ctx);
@@ -1438,7 +1438,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("a failing dialog leaves the footer intact and is not retried", async () => {
-		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as typeof fetch;
+		globalThis.fetch = (async () => profile({ usage: 98, budget_limit: 100 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, confirms } = context();
 		ctx.ui.confirm = async (title: string, message: string, options?: unknown) => {
@@ -1453,7 +1453,7 @@ describe("budget footer and feedback prompt", () => {
 	});
 
 	test("a failed profile lookup leaves no footer and does not throw", async () => {
-		globalThis.fetch = (async () => new Response("nope", { status: 500 })) as typeof fetch;
+		globalThis.fetch = (async () => new Response("nope", { status: 500 })) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, statuses, confirms } = context();
 		h.session_start({ reason: "startup" }, ctx);
@@ -1469,7 +1469,7 @@ describe("budget footer and feedback prompt", () => {
 				resolveFetch = resolve;
 			});
 			return profile({ usage: 98, budget_limit: 100 });
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		const h = await handlers();
 		const { ctx, confirms } = context();
 		h.after_provider_response({ status: 402, headers: {} }, ctx);
@@ -1502,7 +1502,7 @@ describe("budget arithmetic", () => {
 					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 0.55, budget_limit: 1 }] }],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		expect((await fetchBobBudget("test-token"))?.percentage).toBe(45);
 	});
 
@@ -1513,7 +1513,7 @@ describe("budget arithmetic", () => {
 					instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 110, budget_limit: 100 }] }],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		expect((await fetchBobBudget("test-token"))?.percentage).toBe(-10);
 	});
 });
@@ -1548,7 +1548,7 @@ describe("session teardown", () => {
 				JSON.stringify({ instances: [{ instance_id: "i", instance_status: "active", teams: [{ id: "t", usage: 98, budget_limit: 100 }] }] }),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
 			);
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 
 		const captured = captureProviderRegistration();
 		await bobProvider(captured.pi);

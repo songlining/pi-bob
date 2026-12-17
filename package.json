@@ -18,6 +18,7 @@
   "files": [
     "extensions/bob.ts",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "author": "Larry Song",
@@ -32,7 +33,9 @@
   "homepage": "https://github.com/songlining/pi-bob#readme",
   "scripts": {
     "check": "pi -e . --list-models >/dev/null",
+    "typecheck": "tsc --noEmit",
     "test": "bun test",
+    "prepublishOnly": "bun run typecheck && bun test",
     "clean": "echo 'nothing to clean'",
     "build": "echo 'nothing to build'"
   },
@@ -42,6 +45,8 @@
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "0.80.7",
-    "@earendil-works/pi-coding-agent": "0.80.7"
+    "@earendil-works/pi-coding-agent": "0.80.7",
+    "@types/bun": "^1.4.5",
+    "typescript": "^5.9.3"
   }
 }
